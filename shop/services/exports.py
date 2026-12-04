@@ -34,11 +34,12 @@ def csv_bytes(header: list[str], rows) -> bytes:
 
 
 def catalog_csv() -> bytes:
+    # media не нужна в CSV: сбрасываем prefetch из base_queryset, иначе +1 запрос
     rows = (
         [p.product_sku, p.product_name, p.id_brand.brand_name if p.id_brand else '',
          p.id_category.category_name if p.id_category else '', p.price_now or '', max(p.available, 0),
          p.product_ean or '']
-        for p in base_queryset().order_by('product_sku').iterator(chunk_size=2000)
+        for p in base_queryset().prefetch_related(None).order_by('product_sku').iterator(chunk_size=2000)
     )
     return csv_bytes(['sku', 'name', 'brand', 'category', 'price', 'stock', 'ean'], rows)
 
@@ -54,7 +55,8 @@ def catalog_xml(base_url: str = '') -> bytes:
         parent = f' parentId="{cat.id_parent_id}"' if cat.id_parent_id else ''
         parts.append(f'<category id="{cat.pk}"{parent}>{escape(cat.category_name)}</category>')
     parts.append('</categories><offers>')
-    for p in base_queryset().filter(price_now__isnull=False).order_by('pk').iterator(chunk_size=2000):
+    for p in (base_queryset().prefetch_related(None)
+              .filter(price_now__isnull=False).order_by('pk').iterator(chunk_size=2000)):
         available = 'true' if p.available > 0 else 'false'
         parts.append(
             f'<offer id="{escape(p.product_sku)}" available="{available}">'

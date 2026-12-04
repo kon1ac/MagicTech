@@ -327,7 +327,438 @@ CREATE TABLE return_items (
 );
 
 
+-- =============================================================================
+-- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (для процедур и триггеров)
+-- =============================================================================
+
+CREATE OR REPLACE FUNCTION fn_stock_available(p_product_id BIGINT)
+RETURNS INTEGER
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT COALESCE(stock_quantity, 0) - COALESCE(stock_reserved, 0)
+    FROM stock
+    WHERE id_product = p_product_id;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_order_transition_allowed(
+    p_from VARCHAR,
+    p_to VARCHAR
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+    IF p_from IS NULL OR p_to IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    IF p_from = p_to THEN
+        RETURN TRUE;
+    END IF;
+    RETURN CASE p_from
+        WHEN 'NEW' THEN p_to IN ('PAID', 'CONFIRMED', 'CANCELLED')
+        WHEN 'PAID' THEN p_to IN ('CONFIRMED', 'CANCELLED')
+        WHEN 'CONFIRMED' THEN p_to IN ('ASSEMBLY', 'CANCELLED')
+        WHEN 'ASSEMBLY' THEN p_to IN ('PACKED', 'CANCELLED')
+        WHEN 'PACKED' THEN p_to IN ('COMPLETED', 'RETURNED')
+        WHEN 'COMPLETED' THEN p_to IN ('RETURNED')
+        WHEN 'CANCELLED' THEN FALSE
+        WHEN 'RETURNED' THEN FALSE
+        ELSE FALSE
+    END;
+END;
+$$;
+
+
+-- =============================================================================
+-- ХРАНИМЫЕ ПРОЦЕДУРЫ (7)
+-- =============================================================================
+
+-- 1) Смена статуса заказа с проверкой перехода и записью в audit_log
+CREATE OR REPLACE PROCEDURE sp_change_order_status(
+    p_order_id BIGINT,
+    p_new_status VARCHAR,
+    p_actor_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_old VARCHAR;
+BEGIN
+    SELECT order_status INTO v_old
+    FROM orders
+    WHERE id_order = p_order_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Заказ % не найден', p_order_id;
+    END IF;
+
+    IF NOT fn_order_transition_allowed(v_old, p_new_status) THEN
+        RAISE EXCEPTION 'Переход статуса % -> % запрещен', v_old, p_new_status;
+    END IF;
+
+    UPDATE orders
+    SET order_status = p_new_status,
+        updated_at = NOW()
+    WHERE id_order = p_order_id;
+
+    INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+    VALUES (p_actor_id, 'orders', p_order_id, 'STATUS_CHANGE', NOW());
+END;
+$$;
+
+-- 2) Резервирование остатка под корзину/заказ
+CREATE OR REPLACE PROCEDURE sp_reserve_stock(
+    p_product_id BIGINT,
+    p_qty INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_available INTEGER;
+BEGIN
+    IF p_qty IS NULL OR p_qty <= 0 THEN
+        RAISE EXCEPTION 'Количество для резерва должно быть больше нуля';
+    END IF;
+
+    SELECT COALESCE(stock_quantity, 0) - COALESCE(stock_reserved, 0)
+    INTO v_available
+    FROM stock
+    WHERE id_product = p_product_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Остаток по товару % не найден', p_product_id;
+    END IF;
+
+    IF v_available < p_qty THEN
+        RAISE EXCEPTION 'Недостаточно свободного остатка: доступно %, запрошено %',
+            v_available, p_qty;
+    END IF;
+
+    UPDATE stock
+    SET stock_reserved = stock_reserved + p_qty,
+        updated_at = NOW()
+    WHERE id_product = p_product_id;
+END;
+$$;
+
+-- 3) Снятие резерва
+CREATE OR REPLACE PROCEDURE sp_release_stock(
+    p_product_id BIGINT,
+    p_qty INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF p_qty IS NULL OR p_qty <= 0 THEN
+        RAISE EXCEPTION 'Количество для снятия резерва должно быть больше нуля';
+    END IF;
+
+    UPDATE stock
+    SET stock_reserved = GREATEST(stock_reserved - p_qty, 0),
+        updated_at = NOW()
+    WHERE id_product = p_product_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Остаток по товару % не найден', p_product_id;
+    END IF;
+END;
+$$;
+
+-- 4) Приход товара на склад
+CREATE OR REPLACE PROCEDURE sp_receive_stock(
+    p_product_id BIGINT,
+    p_qty INTEGER,
+    p_actor_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF p_qty IS NULL OR p_qty <= 0 THEN
+        RAISE EXCEPTION 'Количество прихода должно быть больше нуля';
+    END IF;
+
+    UPDATE stock
+    SET stock_quantity = stock_quantity + p_qty,
+        stock_movement_type = 'income',
+        updated_at = NOW()
+    WHERE id_product = p_product_id;
+
+    IF NOT FOUND THEN
+        INSERT INTO stock (id_product, stock_quantity, stock_reserved, stock_movement_type, updated_at)
+        VALUES (p_product_id, p_qty, 0, 'income', NOW());
+    END IF;
+
+    INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+    VALUES (p_actor_id, 'stock', p_product_id, 'RECEIPT', NOW());
+END;
+$$;
+
+-- 5) Подтверждение платежа и перевод заказа в PAID
+CREATE OR REPLACE PROCEDURE sp_confirm_payment(
+    p_payment_id BIGINT,
+    p_actor_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_order_id BIGINT;
+    v_status VARCHAR;
+BEGIN
+    SELECT id_order, payment_status
+    INTO v_order_id, v_status
+    FROM payments
+    WHERE id_payment = p_payment_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Платеж % не найден', p_payment_id;
+    END IF;
+
+    IF v_status = 'SUCCESS' THEN
+        RETURN;
+    END IF;
+
+    UPDATE payments
+    SET payment_status = 'SUCCESS',
+        updated_at = NOW(),
+        id_user = COALESCE(id_user, p_actor_id)
+    WHERE id_payment = p_payment_id;
+
+    UPDATE orders
+    SET order_status = CASE
+            WHEN order_status = 'NEW' THEN 'PAID'
+            ELSE order_status
+        END,
+        order_payment_status = 'SUCCESS',
+        updated_at = NOW()
+    WHERE id_order = v_order_id;
+
+    INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+    VALUES (p_actor_id, 'payments', p_payment_id, 'CONFIRM', NOW());
+END;
+$$;
+
+-- 6) Списание зарезервированного товара по заказу (сборка)
+CREATE OR REPLACE PROCEDURE sp_write_off_for_order(
+    p_order_id BIGINT,
+    p_actor_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN
+        SELECT oi.id_product, oi.order_item_quantity AS qty
+        FROM order_items oi
+        WHERE oi.id_order = p_order_id
+    LOOP
+        UPDATE stock
+        SET stock_quantity = stock_quantity - r.qty,
+            stock_reserved = GREATEST(stock_reserved - r.qty, 0),
+            stock_movement_type = 'write_off',
+            updated_at = NOW()
+        WHERE id_product = r.id_product
+          AND stock_quantity >= r.qty;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Нельзя списать товар % по заказу %', r.id_product, p_order_id;
+        END IF;
+    END LOOP;
+
+    INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+    VALUES (p_actor_id, 'orders', p_order_id, 'WRITE_OFF', NOW());
+END;
+$$;
+
+-- 7) Полный возврат платежа (обновление payment + audit)
+CREATE OR REPLACE PROCEDURE sp_refund_payment(
+    p_payment_id BIGINT,
+    p_amount NUMERIC,
+    p_actor_id BIGINT
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_pay NUMERIC;
+    v_status VARCHAR;
+BEGIN
+    SELECT payment_amount, payment_status
+    INTO v_pay, v_status
+    FROM payments
+    WHERE id_payment = p_payment_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Платеж % не найден', p_payment_id;
+    END IF;
+
+    IF p_amount IS NULL OR p_amount <= 0 OR p_amount > v_pay THEN
+        RAISE EXCEPTION 'Некорректная сумма возврата %', p_amount;
+    END IF;
+
+    UPDATE payments
+    SET payment_status = 'REFUNDED',
+        payment_refund_amount = p_amount,
+        updated_at = NOW(),
+        id_user = COALESCE(p_actor_id, id_user)
+    WHERE id_payment = p_payment_id;
+
+    INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+    VALUES (p_actor_id, 'payments', p_payment_id, 'REFUND', NOW());
+END;
+$$;
+
+
+-- =============================================================================
+-- ТРИГГЕРНЫЕ ФУНКЦИИ И ТРИГГЕРЫ (7)
+-- =============================================================================
+
+-- 1) Запрет недопустимых переходов статуса заказа
+CREATE OR REPLACE FUNCTION tg_orders_validate_status()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.order_status IS DISTINCT FROM OLD.order_status THEN
+        IF NOT fn_order_transition_allowed(OLD.order_status, NEW.order_status) THEN
+            RAISE EXCEPTION 'Триггер: переход статуса заказа % -> % запрещен',
+                OLD.order_status, NEW.order_status;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_orders_validate_status
+BEFORE UPDATE OF order_status ON orders
+FOR EACH ROW
+EXECUTE FUNCTION tg_orders_validate_status();
+
+-- 2) Контроль неотрицательности остатка и резерва
+CREATE OR REPLACE FUNCTION tg_stock_non_negative()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.stock_quantity < 0 THEN
+        RAISE EXCEPTION 'Остаток не может быть отрицательным';
+    END IF;
+    IF NEW.stock_reserved < 0 THEN
+        RAISE EXCEPTION 'Резерв не может быть отрицательным';
+    END IF;
+    IF NEW.stock_reserved > NEW.stock_quantity THEN
+        RAISE EXCEPTION 'Резерв не может превышать остаток';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_stock_non_negative
+BEFORE INSERT OR UPDATE ON stock
+FOR EACH ROW
+EXECUTE FUNCTION tg_stock_non_negative();
+
+-- 3) Цена не отрицательная
+CREATE OR REPLACE FUNCTION tg_prices_non_negative()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.product_price < 0 THEN
+        RAISE EXCEPTION 'Цена не может быть отрицательной';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_prices_non_negative
+BEFORE INSERT OR UPDATE ON prices
+FOR EACH ROW
+EXECUTE FUNCTION tg_prices_non_negative();
+
+-- 4) Количество в позиции заказа > 0
+CREATE OR REPLACE FUNCTION tg_order_items_positive_qty()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.order_item_quantity IS NULL OR NEW.order_item_quantity <= 0 THEN
+        RAISE EXCEPTION 'Количество в позиции заказа должно быть больше нуля';
+    END IF;
+    IF NEW.order_item_price < 0 OR NEW.order_item_total < 0 THEN
+        RAISE EXCEPTION 'Суммы позиции заказа не могут быть отрицательными';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_order_items_positive_qty
+BEFORE INSERT OR UPDATE ON order_items
+FOR EACH ROW
+EXECUTE FUNCTION tg_order_items_positive_qty();
+
+-- 5) Автообновление updated_at у товара
+CREATE OR REPLACE FUNCTION tg_products_set_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.updated_at := NOW();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_products_set_updated_at
+BEFORE UPDATE ON products
+FOR EACH ROW
+EXECUTE FUNCTION tg_products_set_updated_at();
+
+-- 6) Аудит смены статуса заказа
+CREATE OR REPLACE FUNCTION tg_orders_audit_status()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.order_status IS DISTINCT FROM OLD.order_status THEN
+        INSERT INTO audit_log (id_user, audit_object_type, object_id, audit_action, created_at)
+        VALUES (NULL, 'orders', NEW.id_order, 'STATUS_CHANGE', NOW());
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_orders_audit_status
+AFTER UPDATE OF order_status ON orders
+FOR EACH ROW
+EXECUTE FUNCTION tg_orders_audit_status();
+
+-- 7) Блокировка правок возврата после финальных статусов
+CREATE OR REPLACE FUNCTION tg_returns_lock_final()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF OLD.return_status IN ('REFUNDED', 'REJECTED')
+       AND NEW.return_status IS DISTINCT FROM OLD.return_status THEN
+        RAISE EXCEPTION 'Возврат в статусе % нельзя изменять', OLD.return_status;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_returns_lock_final
+BEFORE UPDATE ON returns
+FOR EACH ROW
+EXECUTE FUNCTION tg_returns_lock_final();
+
+
 -- 1. auth_credentials (Учётные данные) — 5 разных ролей
+INSERT INTO auth_credentials (id_user, email, password_hash, user_role, is_active, created_at, updated_at) VALUES
 INSERT INTO auth_credentials (id_user, email, password_hash, user_role, is_active, created_at, updated_at) VALUES
 (1, 'admin_db@magictech.ru',   '$argon2id$v=19$m=65536,t=3,p=4$adminhash',   'admin_db',     TRUE, '2026-01-10 09:00:00', '2026-10-19 10:00:00'),
 (2, 'merchandiser@magictech.ru','$argon2id$v=19$m=65536,t=3,p=4$merchhash',  'merchandiser', TRUE, '2026-01-12 10:00:00', '2026-10-19 10:05:00'),

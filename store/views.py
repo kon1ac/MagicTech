@@ -27,7 +27,7 @@ from shop.services import (
 from shop.services.audit import write_audit
 from shop.services.login_guard import store_login_guard
 from store.forms import CheckoutForm, LoginForm, ProfileForm, RegisterForm, ReviewForm
-from users.auth_session import authenticate_credentials, get_current_user, login_user, logout_user
+from users.auth_session import attempt_login, get_current_user, login_user, logout_user
 from users.constants import (
     ORDER_STATUS_LABELS,
     PAYMENT_METHOD_LABELS,
@@ -184,22 +184,40 @@ def product_review_view(request, sku):
 
 @require_POST
 def wishlist_toggle_view(request, sku):
+    wants_json = request.headers.get('X-Requested-With') == 'fetch'
     user = get_current_user(request)
     if not user:
-        return redirect(f'/account/login/?next=/product/{sku}/')
+        login_url = f'/account/login/?next=/product/{sku}/'
+        if wants_json:
+            return JsonResponse({'ok': False, 'login_url': login_url}, status=401)
+        return redirect(login_url)
     product = get_object_or_404(Product, product_sku=sku)
     # Сначала удаляем: delete() атомарен и идемпотентен, а проверка «есть ли
     # запись» через filter().first() + create() на двойной клик упиралась в
     # UniqueConstraint wishlist_unique и отдавала 500.
     deleted, _ = Wishlist.objects.filter(id_user=user, id_product=product).delete()
     if deleted:
-        messages.info(request, 'Удалено из избранного.')
+        in_wishlist = False
+        message = 'Удалено из избранного.'
+        if not wants_json:
+            messages.info(request, message)
     else:
+        in_wishlist = True
+        message = 'Добавлено в избранное.'
         try:
             Wishlist.objects.create(id_user=user, id_product=product)
         except IntegrityError:
-            pass  # параллельный запрос уже добавил — это и есть нужный результат
-        messages.success(request, 'Добавлено в избранное.')
+            pass  # параллельный запрос уже добавил - это и есть нужный результат
+        if not wants_json:
+            messages.success(request, message)
+    if wants_json:
+        return JsonResponse({
+            'ok': True,
+            'in_wishlist': in_wishlist,
+            'sku': product.product_sku,
+            'message': message,
+            'count': Wishlist.objects.filter(id_user=user).count(),
+        })
     return redirect(_safe_next(request, f'/product/{sku}/'))
 
 
@@ -346,15 +364,22 @@ def login_view(request):
     if request.method == 'POST' and form.is_valid():
         guest_key = request.session.session_key
         email = form.cleaned_data['email']
-        user = authenticate_credentials(email, form.cleaned_data['password'], staff_only=False)
-        if user:
+        attempt = attempt_login(email, form.cleaned_data['password'], staff_only=False)
+        if attempt.user:
             store_login_guard.reset(email, request)
-            login_user(request, user)
-            cart_service.merge_session_cart(guest_key, user)
-            write_audit(user=user, object_type='session', object_id=user.pk, action='store_login', request=request)
+            login_user(request, attempt.user)
+            merge = cart_service.merge_session_cart(guest_key, attempt.user)
+            if merge.warning:
+                messages.warning(request, merge.warning)
+            write_audit(user=attempt.user, object_type='session', object_id=attempt.user.pk,
+                        action='store_login', request=request)
             return redirect(_safe_next(request, '/account/'))
-        store_login_guard.register_fail(email, request)
-        messages.error(request, 'Неверный email или пароль.')
+        if attempt.blocked:
+            # пароль верный, учетка выключена - не копим lockout
+            messages.error(request, attempt.error)
+        else:
+            store_login_guard.register_fail(email, request)
+            messages.error(request, attempt.error or 'Неверный email или пароль.')
     return render(request, 'store/login.html', {'form': form, 'next': request.GET.get('next', '')})
 
 
@@ -376,10 +401,12 @@ def register_view(request):
         profile.pdn_consent_version = getattr(dj_settings, 'MAGTECH_PDN_CONSENT_VERSION', '1.0')
         profile.save()
         login_user(request, user)
-        cart_service.merge_session_cart(guest_key, user)
+        merge = cart_service.merge_session_cart(guest_key, user)
         write_audit(user=user, object_type='user', object_id=user.pk, action='register',
                     after={'pdn_consent': profile.pdn_consent_version}, request=request)
         messages.success(request, 'Добро пожаловать в MagicTech!')
+        if merge.warning:
+            messages.warning(request, merge.warning)
         return redirect(_safe_next(request, '/account/'))
     return render(request, 'store/register.html', {'form': form})
 

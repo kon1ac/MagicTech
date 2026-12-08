@@ -25,7 +25,7 @@ from shop.services import catalog, orders as order_service, payments as payment_
 from shop.services import reviews as review_service
 from shop.services.audit import write_audit
 from shop.services.stock import adjust_stock, receive_stock
-from users.auth_session import authenticate_credentials
+from users.auth_session import attempt_login
 from users.constants import ORDER_STATUS_LABELS, ROLE_CUSTOMER, STAFF_ROLES
 from users.models import ApiToken, AuthCredentials, UserProfiles
 
@@ -196,12 +196,13 @@ class MobileTokenView(APIView):
     def post(self, request):
         ser = s.TokenRequestSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
-        user = authenticate_credentials(ser.validated_data['email'], ser.validated_data['password'], staff_only=False)
-        if not user:
-            raise ValidationError('Неверный email или пароль.')
+        attempt = attempt_login(ser.validated_data['email'], ser.validated_data['password'], staff_only=False)
+        if not attempt.user:
+            raise ValidationError(attempt.error or 'Неверный email или пароль.')
         expires = timezone.now() + timedelta(days=30)
-        token, key = ApiToken.issue(user, 'mobile-app', ['mobile'], expires_at=expires)
-        write_audit(user=user, object_type='api_token', object_id=token.pk, action='issue_mobile', request=request)
+        token, key = ApiToken.issue(attempt.user, 'mobile-app', ['mobile'], expires_at=expires)
+        write_audit(user=attempt.user, object_type='api_token', object_id=token.pk, action='issue_mobile',
+                    request=request)
         return Response({'token': key, 'expires_at': expires})
 
 

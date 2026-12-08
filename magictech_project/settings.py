@@ -187,6 +187,10 @@ MAGTECH_YOOKASSA_WEBHOOK_SECRET = os.environ['YOOKASSA_WEBHOOK_SECRET']
 # без ограничения одна большая запись раздувала бы таблицу логов.
 MAGTECH_PAYMENT_LOG_MAX_BYTES = 16384
 MAGTECH_BACKUP_DIR = Path(os.environ.get('MAGTECH_BACKUP_DIR', BASE_DIR / 'backups'))
+# Сколько дней хранить файлы бэкапов (ротация cleanup-backups). Последние
+# успешные full-копии (MAGTECH_BACKUP_KEEP_FULL) не удаляются никогда.
+MAGTECH_BACKUP_KEEP_DAYS = int(os.environ.get('MAGTECH_BACKUP_KEEP_DAYS', 30))
+MAGTECH_BACKUP_KEEP_FULL = int(os.environ.get('MAGTECH_BACKUP_KEEP_FULL', 3))
 MAGTECH_ARCHIVE_AFTER_DAYS = 365
 
 # Защита от перебора пароля: сколько неудачных входов с одного IP и по одному

@@ -8,7 +8,7 @@
   <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-18+-336791?logo=postgresql&logoColor=white"/>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white"/>
   <img alt="DRF" src="https://img.shields.io/badge/DRF-3.18-092E20?logo=djangoproject&logoColor=white"/>
-  <img alt="Tests" src="https://img.shields.io/badge/тесты-91_passed-10b981"/>
+  <img alt="Tests" src="https://img.shields.io/badge/тесты-107_passed-10b981"/>
 </p>
 
 ---
@@ -76,7 +76,7 @@ magictech_project/  ← настройки, маршруты, WSGI/ASGI
 ├── api/            ← REST API (DRF) + OpenAPI/Swagger
 ├── templates/      ← HTML-шаблоны
 ├── static/         ← CSS/JS, шрифты, брендбук
-└── tests/          ← 91 тест: функциональные, интеграционные, безопасность
+└── tests/          ← 107 тестов: функциональные, интеграционные, безопасность
 ```
 
 ---
@@ -378,7 +378,7 @@ magictech_project/  ← настройки, маршруты, WSGI/ASGI
 ## Тесты
 
 ```bash
-python manage.py test tests                 # 91 тест — все прошли
+python manage.py test tests                 # 107 тестов - все прошли
 python manage.py test tests --keepdb        # с кэшем миграций (быстрее)
 ```
 
@@ -453,13 +453,16 @@ python -c "import secrets; print(secrets.token_hex(32))"                        
 | `DJANGO_ALLOWED_HOSTS` | нет | `127.0.0.1` при DEBUG, иначе пусто | Разрешённые Host через запятую |
 | `REDIS_URL` | нет | — | URL Redis для кэша |
 | `MAGTECH_BACKUP_DIR` | нет | `./backups` | Каталог бэкапов |
+| `MAGTECH_BACKUP_KEEP_DAYS` | нет | `30` | Ротация cleanup-backups: возраст файлов |
+| `MAGTECH_BACKUP_KEEP_FULL` | нет | `3` | Сколько последних успешных full не удалять |
 | `PG_BIN` | нет | PATH | Путь к утилитам PostgreSQL |
 
 ---
 
 ## Регламентные задания
 
-Планировщик `python manage.py run_scheduled_jobs` запускается раз в минуту (cron / Windows Task Scheduler):
+Планировщик `python manage.py run_scheduled_jobs` запускается раз в минуту (cron / Windows Task Scheduler).
+На Windows один раз: `scripts\setup_windows_scheduler.ps1` (задача `MagicTechJobs`, лог `logs\scheduled_jobs.log`):
 
 | Задание | Расписание |
 |---------|-----------|

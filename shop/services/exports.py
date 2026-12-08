@@ -9,7 +9,7 @@ from xml.sax.saxutils import escape
 
 from django.utils import timezone
 
-from shop.models import Category, Order
+from shop.models import Category, Order, Payment
 from shop.services.catalog import base_queryset
 from users.constants import ORDER_STATUS_LABELS, PAYMENT_METHOD_LABELS
 
@@ -70,6 +70,31 @@ def catalog_xml(base_url: str = '') -> bytes:
         )
     parts.append('</offers></shop></yml_catalog>')
     return ''.join(parts).encode('utf-8')
+
+
+def statement_rows_from_payments(*, statuses: tuple[str, ...] = ('PENDING',), limit: int = 500) -> list[list[str]]:
+    """Строки выписки date/purpose/amount из платежей в системе (для демо и сверки без ручного CSV)."""
+    qs = (Payment.objects
+          .filter(payment_status__in=statuses)
+          .exclude(payment_provider='cod')
+          .select_related('id_order')
+          .order_by('created_at')[:limit])
+    rows = []
+    for payment in qs:
+        order = payment.id_order
+        if not order:
+            continue
+        when = payment.paid_at or payment.created_at
+        rows.append([
+            timezone.localtime(when).strftime('%d.%m.%Y'),
+            f'Оплата заказа {order.order_number}',
+            f'{payment.payment_amount:.2f}',
+        ])
+    return rows
+
+
+def statement_csv_from_payments(*, statuses: tuple[str, ...] = ('PENDING',), limit: int = 500) -> bytes:
+    return csv_bytes(['date', 'purpose', 'amount'], statement_rows_from_payments(statuses=statuses, limit=limit))
 
 
 def orders_csv(queryset) -> bytes:

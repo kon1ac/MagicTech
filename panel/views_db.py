@@ -56,19 +56,23 @@ def db_schema_view(request):
 
 @db_view('backup')
 def db_backups_view(request):
+    from django.conf import settings
+
     backups = BackupRecord.objects.select_related('id_user').order_by('-created_at')
     return render(request, 'panel/db/backups.html', {
         'page_obj': paginate(request, backups, request.panel_user),
         'restore_form': RestoreForm(),
         'import_form': BackupImportForm(),
+        'db_name': settings.DATABASES['default']['NAME'],
+        'keep_days': getattr(settings, 'MAGTECH_BACKUP_KEEP_DAYS', 30),
         'policy': [
             ('Полный бэкап БД', 'ежедневно, 02:00 (ночное окно), задание backup-full'),
             ('Инкрементальный', 'каждые 4 часа (транзакционные таблицы) + непрерывный архив WAL'),
             ('Справочники и конфигурации', 'при каждом релизе / изменении схемы, задание backup-schema'),
-            ('Импорт дампа', 'загрузка .dump (pg_dump -Fc) → запись в список → restore рабочей БД'),
-            ('Хранение', 'не менее 30 дней, ротация — задание cleanup-backups'),
+            ('Импорт дампа', 'загрузка .dump (pg_dump -Fc) -> запись в список -> restore рабочей БД'),
+            ('Хранение', 'MAGTECH_BACKUP_KEEP_DAYS (30) + последние full; ротация cleanup-backups'),
             ('Проверка restore', 'ежемесячно на тестовом контуре (<БД>_restore_test), задание verify-restore'),
-            ('RPO / RTO', '≤ 15 минут (archive_timeout = 900 с) / ≤ 1 часа'),
+            ('RPO / RTO', '<= 15 минут (archive_timeout = 900 с) / <= 1 часа'),
         ],
     })
 

@@ -23,8 +23,8 @@
     {% endif %}
   </div>
   {% if store_user %}
-  <form method="post" action="{% url 'store:wishlist_toggle' p.product_sku %}" style="display:contents">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
-    <button class="wish-btn{% if p.id_product in wishlist %} is-on{% endif %}" type="submit" data-beat aria-label="В избранное">
+  <form method="post" action="{% url 'store:wishlist_toggle' p.product_sku %}" style="display:contents" data-wishlist-toggle>{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+    <button class="wish-btn{% if p.id_product in wishlist %} is-on{% endif %}" type="submit" data-beat aria-label="{% if p.id_product in wishlist %}Убрать из избранного{% else %}В избранное{% endif %}" aria-pressed="{% if p.id_product in wishlist %}true{% else %}false{% endif %}">
       <svg viewBox="0 0 24 24" fill="{% if p.id_product in wishlist %}currentColor{% else %}none{% endif %}" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20s-7.5-4.6-7.5-9.4A4.1 4.1 0 0 1 12 8.2a4.1 4.1 0 0 1 7.5 2.4C19.5 15.4 12 20 12 20z"/></svg>
     </button>
   </form>

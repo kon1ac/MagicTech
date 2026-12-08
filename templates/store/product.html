@@ -45,8 +45,8 @@
         <button class="btn btn-primary" type="submit">В корзину</button>
       </form>
       {% endif %}
-      <form method="post" action="{% url 'store:wishlist_toggle' product.product_sku %}" style="margin-top:.75rem">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
-        <button class="btn btn-sm" type="submit" data-beat>{% if in_wishlist %}♥ В избранном{% else %}♡ В избранное{% endif %}</button>
+      <form method="post" action="{% url 'store:wishlist_toggle' product.product_sku %}" style="margin-top:.75rem" data-wishlist-toggle>{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+        <button class="btn btn-sm wish-btn{% if in_wishlist %} is-on{% endif %}" type="submit" data-beat data-wish-label aria-pressed="{% if in_wishlist %}true{% else %}false{% endif %}">{% if in_wishlist %}♥ В избранном{% else %}♡ В избранное{% endif %}</button>
       </form>
     </div>
     {% endwith %}

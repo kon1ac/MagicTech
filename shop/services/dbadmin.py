@@ -379,6 +379,38 @@ def import_backup_file(
     return record
 
 
+def _backup_after_restore(record: BackupRecord, path: Path) -> BackupRecord:
+    """После pg_restore --clean таблица backups берется из дампа.
+
+    Импортированная или только что созданная запись может отсутствовать в дампе -
+    тогда ищем по file_path или заново вставляем снимок полей из памяти.
+    """
+    try:
+        record.refresh_from_db()
+        return record
+    except BackupRecord.DoesNotExist:
+        pass
+    existing = BackupRecord.objects.filter(file_path=str(path)).order_by('-pk').first()
+    if existing:
+        return existing
+    from users.models import AuthCredentials
+
+    user_id = record.id_user_id
+    if user_id and not AuthCredentials.objects.filter(pk=user_id).exists():
+        user_id = None
+    return BackupRecord.objects.create(
+        backup_kind=record.backup_kind,
+        file_path=str(path),
+        file_size=record.file_size or 0,
+        checksum=record.checksum,
+        backup_status=record.backup_status or 'success',
+        backup_output=record.backup_output,
+        verify_status=record.verify_status,
+        verified_at=record.verified_at,
+        id_user_id=user_id,
+    )
+
+
 def restore_backup(record: BackupRecord, *, actor, confirm_name: str, request=None) -> BackupRecord:
     """Восстановление рабочей БД из копии. Критическая операция: нужно ввести имя БД."""
     db_name = settings.DATABASES['default']['NAME']
@@ -388,34 +420,91 @@ def restore_backup(record: BackupRecord, *, actor, confirm_name: str, request=No
     if not path.exists():
         raise ValidationError('Файл копии не найден.')
     if record.checksum and _sha256(path) != record.checksum:
-        raise ValidationError('Контрольная сумма не совпадает — восстановление запрещено.')
-    write_audit(user=actor, object_type='backup', object_id=record.pk, action='restore_started',
+        raise ValidationError('Контрольная сумма не совпадает - восстановление запрещено.')
+    record_pk = record.pk
+    write_audit(user=actor, object_type='backup', object_id=record_pk, action='restore_started',
                 after={'file': path.name}, request=request)
     env, conn = _pg_env()
     connection.close()
     proc = subprocess.run([_pg_bin('pg_restore'), *conn, '-d', db_name, '--clean', '--if-exists', '--no-owner',
                            '--single-transaction', str(path)], env=env, capture_output=True, text=True, timeout=3600)
-    record.refresh_from_db()
+    # Успешный --clean подменяет backups; неуспешный --single-transaction откатывает дамп.
+    record = _backup_after_restore(record, path)
     record.restored_at = timezone.now()
     record.backup_output = ((record.backup_output or '') + '\n[restore] ' + (proc.stderr or 'OK'))[-4000:]
     record.save()
-    write_audit(user=actor, object_type='backup', object_id=record.pk,
+    audit_user = actor
+    try:
+        from users.models import AuthCredentials
+        if actor is not None and not AuthCredentials.objects.filter(pk=getattr(actor, 'pk', None)).exists():
+            audit_user = None
+    except Exception:
+        audit_user = None
+    write_audit(user=audit_user, object_type='backup', object_id=record.pk,
                 action='restore_ok' if proc.returncode == 0 else 'restore_failed',
-                after={'returncode': proc.returncode}, request=request)
+                after={'returncode': proc.returncode, 'file': path.name, 'pre_restore_id': record_pk},
+                request=request)
     if proc.returncode != 0:
         raise ValidationError('pg_restore завершился с ошибкой: ' + proc.stderr[-500:])
     return record
 
 
-def cleanup_old_backups(keep_days: int = 30) -> int:
-    """Ротация: копии старше keep_days удаляются (последняя полная проверенная — сохраняется всегда)."""
+def cleanup_old_backups(keep_days: int | None = None) -> int:
+    """Ротация копий старше keep_days + сиротских .dump на диске.
+
+    Не удаляются:
+    - последние N успешных full (MAGTECH_BACKUP_KEEP_FULL, по умолчанию 3);
+    - последняя full с verify_status=ok (если есть).
+    """
+    keep_days = keep_days if keep_days is not None else int(getattr(settings, 'MAGTECH_BACKUP_KEEP_DAYS', 30))
+    keep_full = max(1, int(getattr(settings, 'MAGTECH_BACKUP_KEEP_FULL', 3)))
     cutoff = timezone.now() - timedelta(days=keep_days)
-    keep = BackupRecord.objects.filter(backup_kind='full', verify_status='ok').order_by('-created_at').first()
+    keep_ids: set[int] = set()
+    for pk in (BackupRecord.objects
+               .filter(backup_kind='full', backup_status='success')
+               .order_by('-created_at')
+               .values_list('pk', flat=True)[:keep_full]):
+        keep_ids.add(pk)
+    verified = (BackupRecord.objects
+                .filter(backup_kind='full', verify_status='ok')
+                .order_by('-created_at')
+                .values_list('pk', flat=True)
+                .first())
+    if verified:
+        keep_ids.add(verified)
+
     removed = 0
-    for record in BackupRecord.objects.filter(created_at__lt=cutoff).exclude(pk=getattr(keep, 'pk', None)):
-        Path(record.file_path).unlink(missing_ok=True)
+    tracked_paths: set[Path] = set()
+    for record in BackupRecord.objects.all():
+        path = Path(record.file_path)
+        tracked_paths.add(path.resolve() if path.exists() else path)
+        if record.pk in keep_ids:
+            continue
+        if record.created_at >= cutoff:
+            continue
+        path.unlink(missing_ok=True)
+        # рядом мог лежать .sha256 от scripts/backup_full.ps1
+        Path(str(path) + '.sha256').unlink(missing_ok=True)
         record.delete()
         removed += 1
+
+    # сиротские дампы: файл есть, записи в backups нет, старше keep_days
+    backup_dir = Path(settings.MAGTECH_BACKUP_DIR)
+    if backup_dir.is_dir():
+        for orphan in backup_dir.glob('*.dump'):
+            resolved = orphan.resolve()
+            if resolved in tracked_paths or orphan in tracked_paths:
+                continue
+            age_ok = True
+            try:
+                mtime = datetime.fromtimestamp(orphan.stat().st_mtime, tz=timezone.get_current_timezone())
+                age_ok = mtime < cutoff
+            except OSError:
+                age_ok = True
+            if age_ok:
+                orphan.unlink(missing_ok=True)
+                Path(str(orphan) + '.sha256').unlink(missing_ok=True)
+                removed += 1
     return removed
 
 
@@ -510,7 +599,7 @@ DEFAULT_JOBS = [
     ('backup-incremental', 'Инкрементальный бэкап транзакционных данных', '0 */4 * * *', 'backup_incremental'),
     ('backup-schema', 'Бэкап схемы и справочников (также при каждом релизе)', '30 2 * * 1', 'backup_schema'),
     ('vacuum-analyze', 'VACUUM ANALYZE — обслуживание статистики и мёртвых строк', '30 3 * * *', 'vacuum_analyze'),
-    ('cleanup-backups', 'Ротация копий: хранение 30 дней', '0 6 * * *', 'cleanup_backups'),
+    ('cleanup-backups', 'Ротация копий: MAGTECH_BACKUP_KEEP_DAYS + последние full', '0 6 * * *', 'cleanup_backups'),
     ('verify-restore', 'Проверка restore на тестовом контуре', '0 5 1 * *', 'verify_restore'),
     ('archive-orders', 'Архивация закрытых заказов старше 365 дней', '0 4 1 * *', 'archive_orders'),
 ]
@@ -567,7 +656,11 @@ def run_job(job: ScheduledJob, *, actor=None, request=None) -> ScheduledJob:
         'backup_incremental': lambda: _backup_summary(create_backup('incremental', actor=actor)),
         'backup_schema': lambda: _backup_summary(create_backup('schema', actor=actor)),
         'vacuum_analyze': vacuum_analyze,
-        'cleanup_backups': lambda: f'Удалено копий: {cleanup_old_backups()}',
+        'cleanup_backups': lambda: (
+            f'Удалено копий/файлов: {cleanup_old_backups()} '
+            f'(хранить {getattr(settings, "MAGTECH_BACKUP_KEEP_DAYS", 30)} дн., '
+            f'оставить full x{getattr(settings, "MAGTECH_BACKUP_KEEP_FULL", 3)})'
+        ),
         'verify_restore': _verify_latest,
         'archive_orders': lambda: f'Заархивировано заказов: {archive_old_orders(actor=actor)}',
     }

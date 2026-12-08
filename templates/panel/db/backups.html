@@ -2,34 +2,116 @@
 {% load panel_extras %}
 {% block title %}Бэкапы и restore{% endblock %}
 {% block content %}
-<header class="page-header"><div><h1>Резервное копирование и восстановление</h1>
-  <p class="muted">Создание полного дампа → импорт чужого .dump → проверка → восстановление рабочей БД (только DB_ADMIN).</p></div></header>
+<header class="page-header">
+  <div>
+    <h1>Резервное копирование</h1>
+    <p class="muted">Сценарий: создать или импортировать копию → при необходимости проверить → восстановить рабочую БД. Restore только для DB_ADMIN.</p>
+  </div>
+</header>
 {% include 'panel/db/_tabs.html' %}
-<div class="grid-2">
-  <section class="card"><h2>Регламент</h2><dl class="props">{% for k, v in policy %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
-    <p class="hint">Расписание: <code>manage.py run_scheduled_jobs</code>. Скрипты ОС — <code>scripts/backup_*.sh|ps1</code>.</p></section>
-  <section class="card"><h2>1. Создать полный бэкап</h2>
+
+<ol class="backup-steps" aria-label="Как работать с бэкапами">
+  <li><strong>Создать</strong> полный дамп текущей БД или <strong>импортировать</strong> готовый <code>.dump</code>.</li>
+  <li>Копия появится в списке ниже со статусом <span class="badge badge-success">success</span>.</li>
+  <li><strong>Проверить</strong> (тестовый restore) и при необходимости <strong>восстановить</strong> рабочую БД - это заменит текущие данные.</li>
+</ol>
+
+<div class="backup-tools">
+  <section class="card backup-tool">
+    <h2>Создать копию</h2>
+    <p class="hint">Снимает снимок этой PostgreSQL-базы через <code>pg_dump -Fc</code>.</p>
     <form method="post" action="{% url 'panel:db_backup_create' %}" class="form-stack">{% csrf_token %}
-      <p><select name="kind"><option value="full">Полная (вся БД, pg_dump -Fc)</option><option value="incremental">Инкрементальная</option><option value="schema">Схема + справочники</option></select></p>
-      <button class="btn btn-primary">Создать копию</button></form>
-    <hr style="border:0;border-top:1px solid var(--border);margin:1.25rem 0">
-    <h2>2. Импорт дампа</h2>
+      <p>
+        <label for="id_backup_kind">Тип копии</label>
+        <select id="id_backup_kind" name="kind">
+          <option value="full">Полная (вся БД)</option>
+          <option value="incremental">Инкрементальная</option>
+          <option value="schema">Схема + справочники</option>
+        </select>
+      </p>
+      <button class="btn btn-primary" type="submit">Создать копию</button>
+    </form>
+  </section>
+
+  <section class="card backup-tool">
+    <h2>Импорт .dump</h2>
+    <p class="hint">Файл попадает в каталог копий. Чтобы применить его к БД - кнопка «Восстановить» у строки.</p>
     <form method="post" action="{% url 'panel:db_backup_import' %}" enctype="multipart/form-data" class="form-stack">{% csrf_token %}
       {{ import_form.as_p }}
-      <button class="btn">Загрузить .dump в список копий</button></form>
-    <p class="hint">После загрузки используйте «Восстановить БД» в таблице ниже (нужны права restore).</p>
+      <button class="btn" type="submit">Загрузить в список</button>
+    </form>
   </section>
+
+  <details class="card backup-tool backup-policy">
+    <summary><strong>Регламент и SLA</strong> <span class="muted">RPO / расписание / хранение</span></summary>
+    <dl class="props">{% for k, v in policy %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
+    <p class="hint">Автоматика: задание <code>backup-full</code> в 02:00, ротация <code>cleanup-backups</code> в 06:00 (хранить {{ keep_days|default:30 }} дн., последние full не удаляются). Тик ОС: <code>scripts\setup_windows_scheduler.ps1</code>. Запасной dump: <code>scripts\backup_full.ps1</code>.</p>
+  </details>
 </div>
-<section class="card" style="margin-top:1rem"><h2>3. Копии и восстановление</h2>
-  <div class="table-wrap"><table class="data-table"><thead><tr><th>#</th><th>Тип</th><th>Файл</th><th class="num">Размер</th><th>Статус</th><th>Проверка</th><th>Создана</th><th>Действия</th></tr></thead>
-    <tbody>{% for b in page_obj %}<tr><td>{{ b.pk }}</td><td>{{ b.backup_kind }}</td><td class="hint"><code>{{ b.file_path }}</code><br>sha256 {{ b.checksum|default:'—'|truncatechars:20 }}</td><td class="num">{{ b.file_size|filesizeformat }}</td>
-      <td><span class="badge badge-{{ b.backup_status }}">{{ b.backup_status }}</span></td><td>{% if b.verify_status %}<span class="badge badge-{{ b.verify_status }}">{{ b.verify_status }}</span> {% udate b.verified_at %}{% else %}—{% endif %}{% if b.restored_at %}<br>restore: {% udate b.restored_at %}{% endif %}</td><td>{% udate b.created_at %}</td>
-      <td>{% if b.backup_status == 'success' %}
-        <form method="post" action="{% url 'panel:db_backup_verify' b.pk %}" style="display:inline">{% csrf_token %}<button class="btn btn-sm">Проверить</button></form>
-        {% can 'db' 'restore' as can_restore %}{% if can_restore and b.backup_kind == 'full' %}
-        <details class="inline" open><summary class="btn btn-sm btn-danger">Восстановить БД…</summary>
-          <form method="post" action="{% url 'panel:db_backup_restore' b.pk %}" class="form-stack critical-box" data-confirm="ВНИМАНИЕ: текущая база будет заменена данными из копии. Продолжить?">{% csrf_token %}{{ restore_form.as_p }}<button class="btn btn-danger btn-sm">Применить дамп к рабочей БД</button></form></details>{% endif %}
-      {% endif %}{% if b.backup_output %}<details class="inline"><summary>лог</summary><pre class="code">{{ b.backup_output }}</pre></details>{% endif %}</td></tr>
-    {% empty %}<tr><td colspan="8" class="muted">Копий пока нет — создайте или импортируйте</td></tr>{% endfor %}</tbody></table></div>
-  {% include 'panel/partials/pagination.html' %}</section>
+
+<section class="card backup-list-card">
+  <div class="backup-list-head">
+    <h2>Список копий</h2>
+    <p class="hint">Рабочая БД: <code>{{ db_name }}</code>. Для restore введите это имя в форме подтверждения.</p>
+  </div>
+
+  {% can 'db' 'restore' as can_restore %}
+  <div class="backup-list">
+    {% for b in page_obj %}
+    <article class="backup-item {% if b.backup_status != 'success' %}is-failed{% endif %}">
+      <header class="backup-item-main">
+        <div class="backup-item-title">
+          <span class="backup-id">#{{ b.pk }}</span>
+          <span class="badge badge-{{ b.backup_kind }}">{{ b.backup_kind }}</span>
+          <span class="badge badge-{{ b.backup_status }}">{{ b.backup_status }}</span>
+          {% if b.verify_status %}<span class="badge badge-{{ b.verify_status }}">check: {{ b.verify_status }}</span>{% endif %}
+        </div>
+        <p class="backup-file" title="{{ b.file_path }}">
+          <code>{{ b.file_path|basename }}</code>
+          <span class="muted">{{ b.file_size|filesizeformat }}</span>
+        </p>
+        <p class="backup-meta muted">
+          создана {% udate b.created_at %}
+          {% if b.id_user %} · {{ b.id_user.email }}{% endif %}
+          {% if b.checksum %} · sha {{ b.checksum|truncatechars:16 }}{% endif %}
+          {% if b.verified_at %} · проверена {% udate b.verified_at %}{% endif %}
+          {% if b.restored_at %} · restore {% udate b.restored_at %}{% endif %}
+        </p>
+      </header>
+
+      <div class="backup-item-actions">
+        {% if b.backup_status == 'success' %}
+        <form method="post" action="{% url 'panel:db_backup_verify' b.pk %}">{% csrf_token %}
+          <button class="btn btn-sm" type="submit" title="pg_restore в тестовую БД *_restore_test">Проверить</button>
+        </form>
+        {% if can_restore and b.backup_kind == 'full' %}
+        <details class="backup-restore">
+          <summary class="btn btn-sm btn-danger">Восстановить БД</summary>
+          <form method="post" action="{% url 'panel:db_backup_restore' b.pk %}" class="form-stack critical-box"
+                data-confirm="ВНИМАНИЕ: текущая база {{ db_name }} будет заменена данными из этой копии. Продолжить?">{% csrf_token %}
+            <p class="hint">Подтверждение: введите имя БД <code>{{ db_name }}</code> и отметьте согласие.</p>
+            {{ restore_form.as_p }}
+            <button class="btn btn-danger btn-sm" type="submit">Применить дамп к рабочей БД</button>
+          </form>
+        </details>
+        {% elif can_restore %}
+        <span class="hint">Restore только для full-копий</span>
+        {% endif %}
+        {% else %}
+        <span class="hint">Копия неуспешна - restore недоступен</span>
+        {% endif %}
+        {% if b.backup_output %}
+        <details class="backup-log">
+          <summary class="btn btn-sm">Лог</summary>
+          <pre class="code">{{ b.backup_output }}</pre>
+        </details>
+        {% endif %}
+      </div>
+    </article>
+    {% empty %}
+    <p class="muted backup-empty">Копий пока нет. Создайте снимок выше или загрузите <code>.dump</code>.</p>
+    {% endfor %}
+  </div>
+  {% include 'panel/partials/pagination.html' %}
+</section>
 {% endblock %}

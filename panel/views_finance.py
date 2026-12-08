@@ -3,17 +3,29 @@
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db.models import Q
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from panel.decorators import panel_login_required, permission_required
 from panel.forms import ManualConfirmForm, RefundForm, ReturnAuditEditForm, ReturnStatusForm, StatementUploadForm
 from panel.listing import apply_sorting, default_filter_redirect, list_context, paginate
 from shop.models import BankStatementImport, Order, Payment, Return, ReturnReason
-from shop.services import imports, payments as payment_service, returns as return_service
+from shop.services import exports, imports, payments as payment_service, returns as return_service
 from shop.services.audit import object_history
 from users.constants import PAYMENT_STATUS_LABELS, RETURN_STATUS_FLOW, RETURN_STATUS_LABELS
 from users.permissions import has_permission
+
+
+def _statement_status_filter(request) -> tuple[str, ...]:
+    """pending (по умолчанию) | success | all - какие платежи класть в автовыписку."""
+    kind = (request.GET.get('from') or request.POST.get('from') or 'pending').strip().lower()
+    if kind == 'success':
+        return ('SUCCESS',)
+    if kind == 'all':
+        return ('PENDING', 'SUCCESS')
+    return ('PENDING',)
 
 
 @panel_login_required
@@ -109,8 +121,55 @@ def statement_list_view(request):
             return redirect('panel:statement_detail', pk=imp.pk)
         except ValidationError as exc:
             messages.error(request, exc.messages[0])
+    pending_count = (Payment.objects.filter(payment_status='PENDING')
+                     .exclude(payment_provider='cod').count())
     qs = BankStatementImport.objects.select_related('id_user').order_by('-created_at')
-    return render(request, 'panel/finance/statement_list.html', {'form': form, 'page_obj': paginate(request, qs, request.panel_user)})
+    return render(request, 'panel/finance/statement_list.html', {
+        'form': form,
+        'page_obj': paginate(request, qs, request.panel_user),
+        'pending_count': pending_count,
+    })
+
+
+@panel_login_required
+@permission_required('payments', 'import')
+def statement_generate_view(request):
+    """Скачать CSV выписки, собранной из платежей в БД (без ручного набора строк)."""
+    statuses = _statement_status_filter(request)
+    payload = exports.statement_csv_from_payments(statuses=statuses)
+    stamp = timezone.localtime().strftime('%Y%m%d_%H%M%S')
+    tag = '+'.join(s.lower() for s in statuses)
+    response = HttpResponse(payload, content_type='text/csv; charset=utf-8')
+    response['Content-Disposition'] = f'attachment; filename="statement_from_{tag}_{stamp}.csv"'
+    return response
+
+
+@panel_login_required
+@permission_required('payments', 'import')
+@require_POST
+def statement_auto_reconcile_view(request):
+    """Собрать выписку из PENDING (или выбранного набора) и сразу прогнать сверку."""
+    statuses = _statement_status_filter(request)
+    rows = exports.statement_rows_from_payments(statuses=statuses)
+    if not rows:
+        messages.warning(request, 'Нет платежей для автовыписки (онлайн PENDING/SUCCESS по фильтру).')
+        return redirect('panel:statement_list')
+    table = imports.Table(headers=['date', 'purpose', 'amount'], rows=rows,
+                          row_numbers=list(range(2, len(rows) + 2)))
+    mapping = imports.guess_mapping(table.headers, imports.STATEMENT_FIELDS)
+    stamp = timezone.localtime().strftime('%Y%m%d_%H%M%S')
+    tag = '+'.join(s.lower() for s in statuses)
+    try:
+        imp = imports.import_bank_statement(
+            table, mapping, actor=request.panel_user,
+            file_name=f'auto_{tag}_{stamp}.csv', source='bank', request=request,
+        )
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+        return redirect('panel:statement_list')
+    messages.success(request, f'Автосверка: строк {imp.rows_total}, сверено {imp.rows_matched}, '
+                              f'несоответствий {imp.rows_mismatched}.')
+    return redirect('panel:statement_detail', pk=imp.pk)
 
 
 @panel_login_required

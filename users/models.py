@@ -86,7 +86,7 @@ class AuthCredentials(models.Model):
     def deactivate(self, reason: str, *, save: bool = True) -> None:
         reason = (reason or '').strip()
         if not reason:
-            raise ValueError('Укажите основание деактивации.')
+            raise ValueError('Укажите основание блокировки.')
         self.is_active = False
         self.deactivation_reason = reason[:500]
         self.deactivated_at = timezone.now()

@@ -78,6 +78,8 @@ def change_order_status(
         _cancel_pending_payments(order)
     if new_status in {'CANCELLED', 'RETURNED'}:
         _release_promotion_usage(order)
+        # sales_count растет на checkout - при отмене/возврате откатываем
+        _adjust_sales_count(order, sign=-1)
     order.order_status = new_status
     order.save(update_fields=['order_status', 'updated_at'])
     write_audit(
@@ -91,7 +93,7 @@ def change_order_status(
 def _release_promotion_usage(order: Order) -> None:
     """Возврат использования промокодов при отмене/возврате заказа.
 
-    Без этого usage_count растёт и на отменённых заказах, и лимит
+    Без этого usage_count растет и на отмененных заказах, и лимит
     (usage_limit) промоакции расходовался впустую.
     """
     promo_ids = OrderPromotion.objects.filter(
@@ -101,6 +103,22 @@ def _release_promotion_usage(order: Order) -> None:
         Promotion.objects.filter(pk=promo_id).update(
             usage_count=Greatest(F('usage_count') - 1, 0)
         )
+
+
+def _adjust_sales_count(order: Order, *, sign: int) -> None:
+    """Корректировка Product.sales_count по позициям заказа (sign +1 / -1)."""
+    if sign not in (1, -1):
+        raise ValueError('sign должен быть +1 или -1')
+    for item in order.items.all():
+        qty = item.order_item_quantity
+        if qty <= 0 or not item.id_product_id:
+            continue
+        if sign > 0:
+            Product.objects.filter(pk=item.id_product_id).update(sales_count=F('sales_count') + qty)
+        else:
+            Product.objects.filter(pk=item.id_product_id).update(
+                sales_count=Greatest(F('sales_count') - qty, 0)
+            )
 
 
 def _cancel_pending_payments(order: Order) -> None:
@@ -221,9 +239,7 @@ def checkout(
             order_item_discount=line.discount,
             order_item_total=line.total,
         )
-        Product.objects.filter(pk=line.product.pk).update(sales_count=F('sales_count') + line.quantity)
-
-        # резерв корзины переходит на заказ; если истёк — резервируем заново с проверкой остатка
+        # резерв корзины переходит на заказ; если истек - резервируем заново с проверкой остатка
         reservation = (
             Reservation.objects.select_for_update()
             .filter(id_cart=cart, id_product=line.product, reservation_status='active')
@@ -243,6 +259,8 @@ def checkout(
         OrderPromotion.objects.create(id_order=order, id_promotion=promo, order_promotion_discount=amount)
         if promo.promotion_promo_code:
             Promotion.objects.filter(pk=promo.pk).update(usage_count=F('usage_count') + 1)
+
+    _adjust_sales_count(order, sign=1)
 
     payment = payment_service.create_payment(order, user=user) if online else None
 

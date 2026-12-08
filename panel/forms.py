@@ -58,10 +58,10 @@ class UserForm(forms.ModelForm):
         fields = ('email', 'user_role', 'is_active', 'deactivation_reason')
         labels = {
             'email': 'Email', 'user_role': 'Роль', 'is_active': 'Активен',
-            'deactivation_reason': 'Основание деактивации',
+            'deactivation_reason': 'Основание блокировки',
         }
         help_texts = {
-            'deactivation_reason': 'Обязательно при блокировке: причина для аудита и пользователя.',
+            'deactivation_reason': 'Обязательно при снятии галочки «Активен»: текст увидит пользователь при входе.',
         }
         widgets = {
             'deactivation_reason': forms.Textarea(attrs={'rows': 2}),
@@ -102,9 +102,13 @@ class UserForm(forms.ModelForm):
         data = super().clean()
         active = data.get('is_active', True)
         reason = (data.get('deactivation_reason') or '').strip()
-        was_active = True if not self.instance.pk else self.instance.is_active
-        if not active and was_active and not reason:
-            self.add_error('deactivation_reason', 'Укажите основание деактивации учётной записи.')
+        if not active and not reason:
+            # если уже был заблокирован - оставляем прежнее основание из instance
+            existing = (getattr(self.instance, 'deactivation_reason', '') or '').strip() if self.instance.pk else ''
+            if not existing:
+                self.add_error('deactivation_reason', 'Укажите основание блокировки учетной записи.')
+            else:
+                data['deactivation_reason'] = existing
         return data
 
     def save(self, commit=True):

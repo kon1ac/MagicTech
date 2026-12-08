@@ -19,6 +19,15 @@ def get_item(mapping, key):
 
 
 @register.filter
+def basename(path):
+    """Имя файла из абсолютного пути (Windows и POSIX)."""
+    if not path:
+        return ''
+    text = str(path).replace('\\', '/')
+    return text.rsplit('/', 1)[-1]
+
+
+@register.filter
 def pii_cipher(profile, field):
     """Превью зашифрованного поля профиля без расшифровки."""
     if profile is None:

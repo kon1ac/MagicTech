@@ -4,7 +4,7 @@
 {% block content %}
 <header class="page-header"><div><h1>{% tr 'Товары' %}</h1><p class="muted">Карточки, цены, характеристики, изображения, SEO</p></div>
   <div class="toolbar"><a class="btn" href="{% url 'panel:io_index' %}">Импорт / экспорт</a>
-  {% can 'products' 'create' as can_create %}{% if can_create %}<a class="btn btn-primary" href="{% url 'panel:product_create' %}">+ Товар <kbd>Alt N</kbd></a>{% endif %}</div></header>
+  {% can 'products' 'create' as can_create %}{% if can_create %}<a class="btn btn-primary" href="{% url 'panel:product_create' %}" title="Ctrl+Alt+N">+ Товар <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>N</kbd></a>{% endif %}</div></header>
 {% include 'panel/partials/page_charts.html' %}
 {% include 'panel/partials/page_stats.html' %}
 <div class="quick-filters">

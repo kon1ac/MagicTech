@@ -2,13 +2,32 @@
 {% load panel_extras %}
 {% block title %}Выписки и сверка{% endblock %}
 {% block content %}
-<header class="page-header"><div><h1>Импорт выписок банка / эквайринга</h1><p class="muted">Автоматический матчинг по номеру заказа (в т.ч. в назначении платежа), сумме и дате; несоответствия — в журнал</p></div></header>
+<header class="page-header"><div><h1>Импорт выписок банка / эквайринга</h1><p class="muted">Автоматический матчинг по номеру заказа (в т.ч. в назначении платежа), сумме и дате; несоответствия - в журнал</p></div></header>
 <div class="grid-2">
-  <section class="card"><form method="post" enctype="multipart/form-data" class="form-stack">{% csrf_token %}{{ form.as_p }}<button class="btn btn-primary">Загрузить и сверить</button></form>
-    <p class="hint">Шаблон: <a href="{% url 'panel:import_template' 'statement' %}">template_statement.csv</a>. Платёж в статусе PENDING при совпадении подтверждается автоматически.</p></section>
-  <section class="card"><h2>Загрузки</h2>
-    <div class="table-wrap"><table class="data-table"><thead><tr><th>#</th><th>Файл</th><th>Источник</th><th class="num">Строк</th><th class="num">Сверено</th><th class="num">Несоотв.</th><th>Дата</th></tr></thead>
-      <tbody>{% for i in page_obj %}<tr><td><a href="{% url 'panel:statement_detail' i.pk %}">{{ i.pk }}</a></td><td>{{ i.file_name }}</td><td>{{ i.statement_source }}</td><td class="num">{{ i.rows_total }}</td><td class="num">{{ i.rows_matched }}</td><td class="num">{{ i.rows_mismatched }}</td><td>{% udate i.created_at %}</td></tr>{% empty %}<tr><td colspan="7" class="muted">Нет загрузок</td></tr>{% endfor %}</tbody></table></div>
-    {% include 'panel/partials/pagination.html' %}</section>
+  <section class="card">
+    <h2>Авто из платежей системы</h2>
+    <p class="hint">Строки выписки собираются из онлайн-платежей в БД (без COD). Сейчас PENDING (кроме COD): <strong>{{ pending_count }}</strong>.</p>
+    <div class="toolbar" style="flex-wrap:wrap;gap:.5rem">
+      <a class="btn" href="{% url 'panel:statement_generate' %}?from=pending">Скачать CSV (PENDING)</a>
+      <a class="btn" href="{% url 'panel:statement_generate' %}?from=success">Скачать CSV (SUCCESS)</a>
+      <form method="post" action="{% url 'panel:statement_auto_reconcile' %}" style="display:inline">{% csrf_token %}
+        <input type="hidden" name="from" value="pending">
+        <button class="btn btn-primary" {% if not pending_count %}disabled title="Нет PENDING"{% endif %}>Сверить PENDING сейчас</button>
+      </form>
+    </div>
+    <p class="hint">Либо загрузи свой файл банка ниже. Шаблон: <a href="{% url 'panel:import_template' 'statement' %}">template_statement.csv</a>.</p>
+  </section>
+  <section class="card">
+    <h2>Загрузка файла</h2>
+    <form method="post" enctype="multipart/form-data" class="form-stack">{% csrf_token %}{{ form.as_p }}
+      <button class="btn btn-primary">Загрузить и сверить</button>
+    </form>
+    <p class="hint">Платеж PENDING при совпадении подтверждается автоматически.</p>
+  </section>
 </div>
+<section class="card" style="margin-top:1rem"><h2>Загрузки</h2>
+  <div class="table-wrap"><table class="data-table"><thead><tr><th>#</th><th>Файл</th><th>Источник</th><th class="num">Строк</th><th class="num">Сверено</th><th class="num">Несоотв.</th><th>Дата</th></tr></thead>
+    <tbody>{% for i in page_obj %}<tr><td><a href="{% url 'panel:statement_detail' i.pk %}">{{ i.pk }}</a></td><td>{{ i.file_name }}</td><td>{{ i.statement_source }}</td><td class="num">{{ i.rows_total }}</td><td class="num">{{ i.rows_matched }}</td><td class="num">{{ i.rows_mismatched }}</td><td>{% udate i.created_at %}</td></tr>{% empty %}<tr><td colspan="7" class="muted">Нет загрузок</td></tr>{% endfor %}</tbody></table></div>
+  {% include 'panel/partials/pagination.html' %}
+</section>
 {% endblock %}

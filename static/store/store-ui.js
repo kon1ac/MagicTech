@@ -1041,11 +1041,96 @@
   }
 
   /* ======================================================================
+     15b. Избранное без перезагрузки страницы
+     ====================================================================== */
+  function applyWishlistState(form, inWishlist) {
+    var btn = form.querySelector('button[type="submit"]');
+    if (!btn) return;
+    btn.classList.toggle('is-on', inWishlist);
+    btn.setAttribute('aria-pressed', inWishlist ? 'true' : 'false');
+    if (btn.hasAttribute('data-wish-label')) {
+      btn.textContent = inWishlist ? '♥ В избранном' : '♡ В избранное';
+    } else {
+      btn.setAttribute('aria-label', inWishlist ? 'Убрать из избранного' : 'В избранное');
+      var svg = btn.querySelector('svg');
+      if (svg) svg.setAttribute('fill', inWishlist ? 'currentColor' : 'none');
+    }
+    if (btn.hasAttribute('data-beat')) {
+      btn.classList.remove('is-beat');
+      void btn.offsetWidth;
+      btn.classList.add('is-beat');
+    }
+  }
+
+  function initWishlist() {
+    on(document, 'submit', 'form[data-wishlist-toggle]', function (e, form) {
+      e.preventDefault();
+      if (form.dataset.pending === '1') return;
+      form.dataset.pending = '1';
+      var btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      fetch(form.action, {
+        method: 'POST',
+        body: new FormData(form),
+        headers: { 'X-CSRFToken': UI.csrf(), 'X-Requested-With': 'fetch', 'Accept': 'application/json' },
+        credentials: 'same-origin'
+      })
+        .then(function (r) {
+          if (r.status === 401) {
+            return r.json().then(function (data) {
+              window.location.href = data.login_url || '/account/login/';
+              return null;
+            });
+          }
+          if (!r.ok) throw new Error('wishlist failed');
+          return r.json();
+        })
+        .then(function (data) {
+          if (!data || !data.ok) return;
+          applyWishlistState(form, !!data.in_wishlist);
+          if (data.message && window.MTStore && MTStore.toast) {
+            MTStore.toast(data.message, data.in_wishlist ? 'success' : 'info');
+          }
+          // на странице /account/wishlist/ после снятия - убираем карточку
+          if (!data.in_wishlist && /\/account\/wishlist\/?$/.test(location.pathname)) {
+            var card = form.closest('.product-card');
+            if (card) {
+              card.style.transition = 'opacity .25s ease, transform .25s ease';
+              card.style.opacity = '0';
+              card.style.transform = 'scale(0.96)';
+              setTimeout(function () {
+                card.remove();
+                if (!document.querySelector('.product-card') && !document.querySelector('.grid .muted')) {
+                  var grid = document.querySelector('.grid');
+                  if (grid) {
+                    var empty = document.createElement('p');
+                    empty.className = 'muted';
+                    empty.textContent = 'Добавляйте товары в избранное кнопкой ♡ на карточке.';
+                    grid.appendChild(empty);
+                  }
+                }
+              }, 260);
+            }
+          }
+        })
+        .catch(function () {
+          if (window.MTStore && MTStore.toast) MTStore.toast('Не удалось обновить избранное', 'error');
+          else form.submit();
+        })
+        .finally(function () {
+          form.dataset.pending = '';
+          if (btn) btn.disabled = false;
+        });
+    });
+  }
+
+  /* ======================================================================
      16. boot
      ====================================================================== */
   function boot() {
     initTilt();
     initFlyToCart();
+    initWishlist();
     drawer.init();
     initGallery();
     initCardGalleries();

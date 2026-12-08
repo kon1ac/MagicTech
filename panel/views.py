@@ -16,7 +16,7 @@ from shop.services.audit import object_history, write_audit
 from shop.services.errors import PROTECTED_ERRORS
 from shop.services.login_guard import login_guard
 from shop.services.reports import net_revenue
-from users.auth_session import authenticate_credentials, get_panel_user, login_user, logout_user
+from users.auth_session import attempt_login, get_panel_user, login_user, logout_user
 from users.constants import ORDER_STATUS_LABELS, ROLE_CHOICES, ROLE_GHOST, ROLE_LABELS
 from users.models import AuthCredentials, SavedFilter, UserSettings
 from users.permissions import ACTION_LABELS, PERMISSION_MATRIX
@@ -36,19 +36,28 @@ def login_view(request):
         return render(request, 'panel/login.html', {'form': form}, status=429)
     if request.method == 'POST' and form.is_valid():
         email = form.cleaned_data['email']
-        user = authenticate_credentials(email, form.cleaned_data['password'])
-        if user:
+        attempt = attempt_login(
+            email, form.cleaned_data['password'],
+            generic_error='Неверный email или пароль, либо нет доступа к панели.',
+        )
+        if attempt.user:
             login_guard.reset(email, request)
-            login_user(request, user)
-            write_audit(user=user, object_type='session', object_id=user.id_user, action='login', request=request)
+            login_user(request, attempt.user)
+            write_audit(user=attempt.user, object_type='session', object_id=attempt.user.id_user,
+                        action='login', request=request)
             next_url = request.GET.get('next', '')
             if next_url.startswith('/panel') and url_has_allowed_host_and_scheme(next_url, {request.get_host()}):
                 return redirect(next_url)
             return redirect('panel:dashboard')
-        login_guard.register_fail(email, request)
-        write_audit(user=None, object_type='session', object_id=None, action='login_failed',
-                    after={'email': email}, request=request)
-        messages.error(request, 'Неверный email или пароль, либо нет доступа к панели.')
+        if attempt.blocked:
+            write_audit(user=None, object_type='session', object_id=None, action='login_blocked',
+                        after={'email': email}, request=request)
+            messages.error(request, attempt.error)
+        else:
+            login_guard.register_fail(email, request)
+            write_audit(user=None, object_type='session', object_id=None, action='login_failed',
+                        after={'email': email}, request=request)
+            messages.error(request, attempt.error or 'Неверный email или пароль, либо нет доступа к панели.')
     return render(request, 'panel/login.html', {'form': form})
 
 
@@ -176,11 +185,11 @@ def user_delete_view(request, pk):
             action, text = 'delete', 'Пользователь удалён.'
             after = {'moved_to_ghost': moved} if moved else None
         except PROTECTED_ERRORS as exc:
-            # Что-то не учтено в переносе — не ломаем историю, просто деактивируем
-            user.is_active = False
-            user.save(update_fields=['is_active', 'updated_at'])
-            action, text = 'deactivate', f'У пользователя есть зависимости — учётная запись деактивирована. ({exc})'
-            after = None
+            # Что-то не учтено в переносе - не ломаем историю, просто блокируем
+            reason = f'Автоблокировка при удалении: зависимости не перенесены ({exc})'
+            user.deactivate(reason)
+            action, text = 'deactivate', f'У пользователя есть зависимости - учетная запись заблокирована. ({exc})'
+            after = {'deactivation_reason': reason}
         write_audit(user=request.panel_user, object_type='user', object_id=pk, action=action,
                     before=snapshot, after=after, request=request)
         messages.success(request, text)
@@ -202,7 +211,7 @@ def user_bulk_view(request):
         return redirect(request.META.get('HTTP_REFERER') or 'panel:user_list')
     ids = [i for i in ids if i != request.panel_user.pk]
     if action == 'deactivate' and not reason:
-        messages.error(request, 'Укажите основание деактивации.')
+        messages.error(request, 'Укажите основание блокировки.')
         return redirect(request.META.get('HTTP_REFERER') or 'panel:user_list')
     if action in ('activate', 'deactivate') and ids:
         for user in AuthCredentials.objects.filter(pk__in=ids):

@@ -67,8 +67,8 @@
   </div>
   <script id="paletteCommands" type="application/json">[
     {% for group in panel_nav %}{% for item in group.links %}{"type": "Раздел", "title": "{{ item.title|escapejs }}", "url": "{% url item.url_name %}"},{% endfor %}{% endfor %}
-    {"type": "Действие", "title": "Новый товар", "url": "/panel/products/new/"},
-    {"type": "Действие", "title": "Приход товара", "url": "/panel/stock/receipt/"},
+    {% can 'products' 'create' as can_new_product %}{% if can_new_product %}{"type": "Действие", "title": "Новый товар", "url": "/panel/products/new/"},{% endif %}
+    {% can 'stock' 'receipt' as can_receipt_cmd %}{% if can_receipt_cmd %}{"type": "Действие", "title": "Приход товара", "url": "/panel/stock/receipt/"},{% endif %}
     {"type": "Действие", "title": "Настройки", "url": "/panel/settings/"}
   ]</script>
   {# доступность переходов по хоткеям для текущей роли: [[префикс, bool], …] #}

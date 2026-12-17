@@ -80,7 +80,8 @@ PERMISSION_MATRIX = {
     'stock': {
         'view': ADMINS | {ROLE_MERCHANDISER, ROLE_PICKER},
         'adjust_critical': ADMINS,
-        'receipt': ADMINS | {ROLE_PICKER},
+        # приход / повтор закупки - товаровед (закупки), не сборщик
+        'receipt': ADMINS | {ROLE_MERCHANDISER},
         'pick': ADMINS | {ROLE_PICKER},
         'print': ADMINS | {ROLE_PICKER},
         'import': ADMINS,
@@ -168,15 +169,26 @@ ACTION_LABELS = {
 }
 
 
+# Контур администратора БД: учетки, ПДн, СУБД, архив, аудит. Каталог/заказы/финансы закрыты.
+DB_ADMIN_ALLOWED = {
+    'dashboard': {'view'},
+    'users': {'view', 'create', 'update', 'delete', 'change_role'},
+    'pii': {'decrypt'},
+    'system': {'view'},
+    'db': {'view', 'backup', 'restore', 'jobs', 'archive', 'grant_archive', 'service_accounts'},
+    'archive': {'view'},
+    'audit': {'view', 'export'},
+}
+
+
 def has_permission(role: str, resource: str, action: str) -> bool:
     """Проверяет, разрешено ли роли выполнить действие на ресурсе.
 
-    DB_ADMIN — «царь и бог»: закрытых дверей перед ним нет. Оговорка одна:
-    личные действия покупателя (store.*) ему не отдаём — он отвечает за
-    целостность данных, а не за оформление чужих заказов, отзывов и возвратов.
+    DB_ADMIN видит и открывает только свой контур (пользователи, БД, архив, аудит).
+    Личные действия покупателя (store.*) ему тоже не отдаем.
     """
-    if role == ROLE_DB_ADMIN and resource != 'store':
-        return True
+    if role == ROLE_DB_ADMIN:
+        return action in DB_ADMIN_ALLOWED.get(resource, set())
     resource_rules = PERMISSION_MATRIX.get(resource, {})
     allowed = resource_rules.get(action, set())
     return role in allowed

@@ -65,18 +65,13 @@ class SecurityTests(MagicTestCase):
         self.assertTrue(AuditLog.objects.filter(audit_object_type='db_access', id_user=self.dbadmin).exists())
 
     def test_dbadmin_has_every_panel_permission(self):
-        """DB_ADMIN — «царь и бог»: ни одной закрытой двери. Кроме личных действий покупателя."""
+        """DB_ADMIN открывает только контур БД, учеток, архива и аудита."""
         from users.constants import ROLE_DB_ADMIN
-        from users.permissions import PERMISSION_MATRIX, has_permission
+        from users.permissions import DB_ADMIN_ALLOWED, PERMISSION_MATRIX, has_permission
 
         for resource, actions in PERMISSION_MATRIX.items():
-            for action, roles in actions.items():
-                if resource == 'store':
-                    # Личные данные (отзыв/возврат/заказ от имени покупателя) — не «власть над БД»,
-                    # они и дальше проверяются матрицей и владельцем записи.
-                    expected = ROLE_DB_ADMIN in roles
-                else:
-                    expected = True
+            for action in actions:
+                expected = action in DB_ADMIN_ALLOWED.get(resource, set())
                 self.assertEqual(has_permission(ROLE_DB_ADMIN, resource, action), expected, f'{resource}.{action}')
 
     def test_ghost_user_cannot_log_in(self):
@@ -100,8 +95,8 @@ class SecurityTests(MagicTestCase):
             audit_object_type='user', audit_action='delete',
             id_user=self.dbadmin, audit_after__contains='"moved_to_ghost"'
         ).exists())
-        # страница заказа не падает: email ghost на месте
-        self.assertEqual(self.client.get(f'/panel/orders/{order.pk}/', secure=True).status_code, 200)
+        # контур заказов администратору БД закрыт
+        self.assertEqual(self.client.get(f'/panel/orders/{order.pk}/', secure=True).status_code, 403)
 
     def test_delete_user_without_orders_is_physical(self):
         self.login_panel(self.dbadmin)
